@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from backend.app.schemas.chat import ChatRequest, ChatResponse
+from backend.app.schemas.chat import ChatRequest, ChatResponse, ChatFeedbackRequest
 from backend.app.services.chat_service import get_chat_service
 
 router = APIRouter(tags=["chat"])
@@ -43,4 +43,22 @@ async def chat_sync_endpoint(request: ChatRequest):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Chat processing error: {str(e)}")
+
+
+@router.post("/chat/feedback")
+async def chat_feedback_endpoint(request: ChatFeedbackRequest):
+    """Record user feedback score (e.g. thumbs up/down, quality rating) against a Langfuse trace."""
+    from backend.app.observability import record_score, flush_traces
+    success = record_score(
+        trace_id=request.trace_id,
+        name=request.name,
+        value=request.value,
+        comment=request.comment
+    )
+    flush_traces()
+    return {
+        "status": "success" if success else "skipped",
+        "trace_id": request.trace_id,
+        "score": request.value
+    }
 

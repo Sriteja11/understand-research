@@ -13,6 +13,7 @@ from backend.app.api.documents import router as documents_router
 from backend.app.api.sessions import router as sessions_router
 from backend.app.api.evaluation import router as evaluation_router
 from backend.app.api.audio import router as audio_router
+from backend.app.observability import shutdown_tracing, is_tracing_enabled
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,7 +32,8 @@ async def lifespan(app: FastAPI):
         print(f"Seed indexing notice: {e}")
 
     yield
-    # Shutdown cleanups if needed
+    # Shutdown cleanups: ensure Langfuse traces are flushed
+    shutdown_tracing()
 
 app = FastAPI(
     title="Evidence-Grounded AI Research Assistant API",
@@ -62,7 +64,8 @@ def health_check():
         "status": "healthy",
         "provider": settings.llm_provider,
         "embedding_model": settings.embedding_model,
-        "audio_model": "Whistle (16.9 MB)"
+        "audio_model": "Whistle (16.9 MB)",
+        "langfuse_observability": "connected" if is_tracing_enabled() else "disabled"
     }
 
 # Serve built frontend if available

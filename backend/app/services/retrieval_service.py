@@ -3,6 +3,7 @@ from backend.app.config import settings
 from backend.app.retrieval.embedder import get_embedding_provider
 from backend.app.retrieval.vector_store import get_vector_store, SearchResult
 from backend.app.retrieval.reranker import get_reranker
+from backend.app.observability import trace_context
 
 class RetrievalService:
     """Retrieve and rerank relevant document chunks for user queries."""
@@ -31,32 +32,93 @@ class RetrievalService:
         if not query_clean:
             return [], False
 
-        # 1. Embed query
-        query_embedding = self.embedder.embed_query(query_clean)
+        with trace_context(
+            name="retrieve-context",
+            as_type="retriever",
+            input={
+                "query": query_clean,
+                "initial_top_k": top_k,
+                "final_top_k": top_n,
+                "relevance_threshold": min_score
+            }
+        ) as ret_obs:
+            # 1. Embed query
+            with trace_context(
+                name="embed-query",
+                as_type="embedding",
+                model=settings.embedding_model,
+                input={"text": query_clean}
+            ) as embed_obs:
+                query_embedding = self.embedder.embed_query(query_clean)
+                embed_obs.update(output={"embedding_dimension": len(query_embedding)})
 
-        # 2. Vector search in ChromaDB
-        candidates = self.vector_store.search(
-            query_embedding=query_embedding,
-            top_k=top_k
-        )
+            # 2. Vector search in ChromaDB
+            with trace_context(
+                name="chroma-vector-search",
+                as_type="span",
+                input={"top_k": top_k}
+            ) as search_obs:
+                candidates = self.vector_store.search(
+                    query_embedding=query_embedding,
+                    top_k=top_k
+                )
+                search_obs.update(
+                    output={
+                        "candidates_retrieved": len(candidates),
+                        "top_candidate": candidates[0].document_name if candidates else None
+                    }
+                )
 
-        if not candidates:
-            return [], False
+            if not candidates:
+                ret_obs.update(
+                    output=[],
+                    metadata={"candidates_count": 0, "is_sufficient": False}
+                )
+                return [], False
 
-        # 3. Rerank candidates
-        reranked = self.reranker.rerank(
-            query=query_clean,
-            results=candidates,
-            top_n=top_n
-        )
+            # 3. Rerank candidates
+            with trace_context(
+                name="cross-encoder-rerank",
+                as_type="span",
+                model=settings.reranker_model,
+                input={"candidate_count": len(candidates), "top_n": top_n}
+            ) as rerank_obs:
+                reranked = self.reranker.rerank(
+                    query=query_clean,
+                    results=candidates,
+                    top_n=top_n
+                )
+                rerank_obs.update(
+                    output={
+                        "reranked_count": len(reranked),
+                        "top_score": round(reranked[0].score, 4) if reranked else None
+                    }
+                )
 
-        # 4. Filter against relevance threshold
-        supported_evidence = [r for r in reranked if r.score >= min_score]
+            # 4. Filter against relevance threshold
+            supported_evidence = [r for r in reranked if r.score >= min_score]
+            is_sufficient = len(supported_evidence) > 0
 
-        if not supported_evidence:
-            return [], False
+            output_summary = [
+                {
+                    "document": r.document_name,
+                    "chunk_id": r.chunk_id,
+                    "page": r.page_number,
+                    "score": round(r.score, 4)
+                }
+                for r in supported_evidence
+            ]
 
-        return supported_evidence, True
+            ret_obs.update(
+                output=output_summary,
+                metadata={
+                    "total_candidates": len(candidates),
+                    "supported_count": len(supported_evidence),
+                    "is_sufficient": is_sufficient
+                }
+            )
+
+            return supported_evidence, is_sufficient
 
 
 _default_retrieval_service = None

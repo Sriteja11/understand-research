@@ -30,4 +30,12 @@ class ChatResponse(BaseModel):
     citations: List[Citation] = Field(default_factory=list)
     grounded: bool = True
     latency_ms: float = 0.0
+    trace_id: Optional[str] = None
+
+
+class ChatFeedbackRequest(BaseModel):
+    trace_id: str
+    name: str = "user_feedback"
+    value: float = Field(..., ge=-1.0, le=1.0)
+    comment: Optional[str] = None
 

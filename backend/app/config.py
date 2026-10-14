@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -46,9 +47,25 @@ class Settings(BaseSettings):
     max_query_length: int = 2000
     max_upload_size_mb: int = 50
 
+    # Langfuse Observability Settings
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_enabled: bool = True
+
     def resolve_path(self, relative_path: str) -> Path:
         return Path(relative_path).resolve()
 
 
 settings = Settings()
+
+# Ensure Langfuse environment variables are populated for SDK and CLI consistency
+if settings.langfuse_public_key:
+    os.environ["LANGFUSE_PUBLIC_KEY"] = settings.langfuse_public_key
+if settings.langfuse_secret_key:
+    os.environ["LANGFUSE_SECRET_KEY"] = settings.langfuse_secret_key
+if settings.langfuse_base_url:
+    os.environ["LANGFUSE_BASE_URL"] = settings.langfuse_base_url
+    if not os.environ.get("LANGFUSE_HOST"):
+        os.environ["LANGFUSE_HOST"] = settings.langfuse_base_url
 

@@ -118,6 +118,15 @@ class EvaluationService:
                 refusal_correct = "insufficient evidence" in chat_res.answer.lower()
                 if refusal_correct:
                     total_refusal_correct += 1
+
+            # Record benchmark scores in Langfuse
+            if chat_res.trace_id:
+                from backend.app.observability import record_score
+                record_score(trace_id=chat_res.trace_id, name="retrieval_hit", value=1.0 if hit else 0.0, comment=f"Question ID: {q_id}")
+                record_score(trace_id=chat_res.trace_id, name="citation_correctness", value=1.0 if citation_correct else 0.0, comment=f"Question ID: {q_id}")
+                record_score(trace_id=chat_res.trace_id, name="groundedness", value=1.0 if grounded else 0.0, comment=f"Question ID: {q_id}")
+                if q_type == "unanswerable":
+                    record_score(trace_id=chat_res.trace_id, name="refusal_accuracy", value=1.0 if refusal_correct else 0.0, comment=f"Question ID: {q_id}")
             else:
                 refusal_correct = True  # Not an unanswerable test
 

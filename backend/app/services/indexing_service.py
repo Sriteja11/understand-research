@@ -10,6 +10,8 @@ from backend.app.ingestion.chunker import chunk_document
 from backend.app.retrieval.embedder import get_embedding_provider
 from backend.app.retrieval.vector_store import get_vector_store
 
+from backend.app.observability import trace_context, propagate_trace_attributes, flush_traces
+
 # In-memory progress tracking for active indexing jobs
 _job_progress: Dict[str, Dict[str, Any]] = {}
 
@@ -48,49 +50,73 @@ class IndexingService:
 
     async def index_document(self, document_id: str, job_id: str, file_path: str, filename: str) -> None:
         """Execute full indexing pipeline asynchronously."""
-        try:
-            # Step 1: Parse
-            self.update_job_status(job_id, document_id, "PARSING", 20)
-            await asyncio.sleep(0.05)
-            parser = get_parser_for_file(file_path)
-            pages = parser.parse(file_path)
+        with trace_context(
+            name="index-document",
+            as_type="span",
+            input={"document_id": document_id, "filename": filename, "file_path": str(file_path)}
+        ) as idx_trace:
+            with propagate_trace_attributes(
+                tags=["ingestion", "indexing"],
+                metadata={"document_id": document_id, "filename": filename}
+            ):
+                try:
+                    # Step 1: Parse
+                    self.update_job_status(job_id, document_id, "PARSING", 20)
+                    await asyncio.sleep(0.05)
+                    with trace_context(name="parse-document", as_type="span", input={"file_path": str(file_path)}) as parse_obs:
+                        parser = get_parser_for_file(file_path)
+                        pages = parser.parse(file_path)
+                        parse_obs.update(output={"pages_extracted": len(pages)})
 
-            if not pages:
-                raise ValueError(f"No pages extracted from {filename}")
+                    if not pages:
+                        raise ValueError(f"No pages extracted from {filename}")
 
-            # Step 2: Chunk
-            self.update_job_status(job_id, document_id, "CHUNKING", 40)
-            await asyncio.sleep(0.05)
-            chunks = chunk_document(
-                document_id=document_id,
-                document_name=filename,
-                pages=pages,
-                chunk_size_words=settings.chunk_size,
-                chunk_overlap_words=settings.chunk_overlap
-            )
+                    # Step 2: Chunk
+                    self.update_job_status(job_id, document_id, "CHUNKING", 40)
+                    await asyncio.sleep(0.05)
+                    with trace_context(name="chunk-document", as_type="span", input={"page_count": len(pages), "chunk_size": settings.chunk_size}) as chunk_obs:
+                        chunks = chunk_document(
+                            document_id=document_id,
+                            document_name=filename,
+                            pages=pages,
+                            chunk_size_words=settings.chunk_size,
+                            chunk_overlap_words=settings.chunk_overlap
+                        )
+                        chunk_obs.update(output={"chunks_created": len(chunks)})
 
-            if not chunks:
-                raise ValueError(f"No usable text chunks generated from {filename}")
+                    if not chunks:
+                        raise ValueError(f"No usable text chunks generated from {filename}")
 
-            # Step 3: Embed
-            self.update_job_status(job_id, document_id, "EMBEDDING", 70)
-            await asyncio.sleep(0.05)
-            texts = [c.text for c in chunks]
-            embeddings = self.embedder.embed_documents(texts)
+                    # Step 3: Embed
+                    self.update_job_status(job_id, document_id, "EMBEDDING", 70)
+                    await asyncio.sleep(0.05)
+                    texts = [c.text for c in chunks]
+                    with trace_context(name="embed-chunks", as_type="embedding", model=settings.embedding_model, input={"chunks_count": len(chunks)}) as emb_obs:
+                        embeddings = self.embedder.embed_documents(texts)
+                        emb_obs.update(output={"embeddings_generated": len(embeddings)})
 
-            # Step 4: Index into ChromaDB
-            self.update_job_status(job_id, document_id, "INDEXING", 90)
-            await asyncio.sleep(0.05)
-            ids = [c.chunk_id for c in chunks]
-            metadatas = [c.metadata for c in chunks]
-            self.vector_store.add(ids=ids, embeddings=embeddings, documents=texts, metadatas=metadatas)
+                    # Step 4: Index into ChromaDB
+                    self.update_job_status(job_id, document_id, "INDEXING", 90)
+                    await asyncio.sleep(0.05)
+                    ids = [c.chunk_id for c in chunks]
+                    metadatas = [c.metadata for c in chunks]
+                    with trace_context(name="chroma-upsert", as_type="span", input={"records_to_insert": len(ids)}) as upsert_obs:
+                        self.vector_store.add(ids=ids, embeddings=embeddings, documents=texts, metadatas=metadatas)
+                        upsert_obs.update(output={"status": "indexed", "count": len(ids)})
 
-            # Step 5: Completed
-            self.update_job_status(job_id, document_id, "COMPLETED", 100)
+                    # Step 5: Completed
+                    self.update_job_status(job_id, document_id, "COMPLETED", 100)
+                    idx_trace.update(
+                        output={"pages": len(pages), "chunks": len(chunks), "status": "COMPLETED"},
+                        metadata={"document_id": document_id, "filename": filename}
+                    )
+                    flush_traces()
 
-        except Exception as err:
-            err_msg = str(err)
-            self.update_job_status(job_id, document_id, "FAILED", 0, error=err_msg)
+                except Exception as err:
+                    err_msg = str(err)
+                    self.update_job_status(job_id, document_id, "FAILED", 0, error=err_msg)
+                    idx_trace.update(level="ERROR", status_message=err_msg)
+                    flush_traces()
 
     async def stream_indexing_progress(self, document_id: str) -> AsyncIterator[str]:
         """Stream SSE events for a document's indexing job."""
