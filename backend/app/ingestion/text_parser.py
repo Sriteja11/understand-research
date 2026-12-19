@@ -1,28 +1,10 @@
-import os
 from typing import List
-from backend.app.ingestion.base import DocumentParser, DocumentPage
+from backend.app.ingestion.base import DocumentPage, DocumentParser, read_text_file
+
 
 class TextParser(DocumentParser):
     """Extract text from plain text files."""
 
     def parse(self, file_path: str) -> List[DocumentPage]:
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(f"File not found: {file_path}")
-
-        if os.path.getsize(file_path) == 0:
-            raise ValueError(f"Empty text file: {os.path.basename(file_path)}")
-
-        content = ""
-        for encoding in ["utf-8", "latin-1", "cp1252"]:
-            try:
-                with open(file_path, "r", encoding=encoding) as f:
-                    content = f.read()
-                break
-            except UnicodeDecodeError:
-                continue
-
-        if not content.strip():
-            raise ValueError(f"Text file contains only whitespace: {os.path.basename(file_path)}")
-
+        content = read_text_file(file_path, file_label="text")
         return [DocumentPage(page_number=1, text=content)]
-

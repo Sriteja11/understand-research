@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import threading
 from typing import List, Dict, Any, Optional, Set
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -49,6 +50,10 @@ class VectorStore(ABC):
     def list_indexed_document_names(self) -> Set[str]:
         pass
 
+    def get_all_chunks(self) -> List[SearchResult]:
+        """Optional corpus scan hook for lexical Stage-1 retrieval."""
+        return []
+
 
 class ChromaVectorStore(VectorStore):
     """Persistent ChromaDB implementation of VectorStore."""
@@ -63,6 +68,9 @@ class ChromaVectorStore(VectorStore):
             name=self.collection_name,
             metadata={"hnsw:space": "cosine"}
         )
+        self._cache_lock = threading.RLock()
+        self._cache_version = 0
+        self._cached_chunks: Optional[List[SearchResult]] = None
 
     def add(
         self,
@@ -94,6 +102,9 @@ class ChromaVectorStore(VectorStore):
                 documents=documents[i:end],
                 metadatas=cleaned_metadatas[i:end]
             )
+        with self._cache_lock:
+            self._cached_chunks = None
+            self._cache_version += 1
 
     def search(
         self,
@@ -148,9 +159,47 @@ class ChromaVectorStore(VectorStore):
             self.collection.delete(where={"document_id": document_id})
         except Exception:
             pass
+        with self._cache_lock:
+            self._cached_chunks = None
+            self._cache_version += 1
 
     def count(self) -> int:
         return self.collection.count()
+
+    def get_all_chunks(self) -> List[SearchResult]:
+        with self._cache_lock:
+            if self._cached_chunks is not None:
+                return [c.model_copy() for c in self._cached_chunks]
+            version_before = self._cache_version
+
+        total = self.count()
+        if total == 0:
+            return []
+
+        data = self.collection.get(include=["documents", "metadatas"])
+        ids = data.get("ids", [])
+        docs = data.get("documents", [])
+        metas = data.get("metadatas", [])
+
+        chunks: List[SearchResult] = []
+        for i in range(len(ids)):
+            meta = metas[i] if i < len(metas) and metas[i] else {}
+            chunks.append(
+                SearchResult(
+                    chunk_id=ids[i],
+                    document_id=str(meta.get("document_id", "")),
+                    document_name=str(meta.get("document_name", "")),
+                    page_number=int(meta.get("page_number", 1)),
+                    section=str(meta.get("section", "General")),
+                    text=docs[i] if i < len(docs) and docs[i] else "",
+                    score=0.0,
+                    metadata=meta
+                )
+            )
+        with self._cache_lock:
+            if self._cache_version == version_before:
+                self._cached_chunks = chunks
+        return [c.model_copy() for c in chunks]
 
     def list_indexed_document_names(self) -> Set[str]:
         total = self.count()
@@ -165,10 +214,14 @@ class ChromaVectorStore(VectorStore):
 
 
 _default_vector_store = None
+_vector_store_lock = threading.Lock()
+
 
 def get_vector_store() -> VectorStore:
     global _default_vector_store
     if _default_vector_store is None:
-        _default_vector_store = ChromaVectorStore()
+        with _vector_store_lock:
+            if _default_vector_store is None:
+                _default_vector_store = ChromaVectorStore()
     return _default_vector_store
 

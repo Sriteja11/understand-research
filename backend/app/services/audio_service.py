@@ -85,21 +85,38 @@ class AudioService:
         except Exception as e:
             raise ValueError(f"Invalid or unsupported WAV audio format: {e}")
 
-        # Decode samples to int16 numpy array
-        if sample_width == 2:
-            samples = np.frombuffer(raw_frames, dtype=np.int16)
-        elif sample_width == 1:
-            # 8-bit unsigned to 16-bit signed
-            samples = (np.frombuffer(raw_frames, dtype=np.uint8).astype(np.int16) - 128) * 256
-        elif sample_width == 4:
-            # 32-bit int to 16-bit int
-            samples = (np.frombuffer(raw_frames, dtype=np.int32) >> 16).astype(np.int16)
-        else:
-            raise ValueError(f"Unsupported audio sample width: {sample_width} bytes")
+        # Validate WAV geometry
+        if n_channels < 1:
+            raise ValueError(f"Invalid audio channel count: {n_channels}")
+        if framerate < 1:
+            raise ValueError(f"Invalid audio sample rate: {framerate}")
 
-        # Downmix multi-channel to mono
-        if n_channels > 1:
-            samples = samples.reshape(-1, n_channels).mean(axis=1).astype(np.int16)
+        # Decode samples to int16 numpy array
+        try:
+            if sample_width == 2:
+                samples = np.frombuffer(raw_frames, dtype=np.int16)
+            elif sample_width == 1:
+                # 8-bit unsigned to 16-bit signed
+                samples = (np.frombuffer(raw_frames, dtype=np.uint8).astype(np.int16) - 128) * 256
+            elif sample_width == 4:
+                # 32-bit int to 16-bit int
+                samples = (np.frombuffer(raw_frames, dtype=np.int32) >> 16).astype(np.int16)
+            else:
+                raise ValueError(f"Unsupported audio sample width: {sample_width} bytes")
+
+            if len(samples) == 0:
+                raise ValueError("Uploaded WAV audio contains no samples.")
+
+            # Downmix multi-channel to mono
+            if n_channels > 1:
+                usable_len = (len(samples) // n_channels) * n_channels
+                if usable_len == 0:
+                    raise ValueError("Uploaded WAV audio contains incomplete channel frames.")
+                samples = samples[:usable_len].reshape(-1, n_channels).mean(axis=1).astype(np.int16)
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"Failed to decode WAV PCM samples: {e}")
 
         # Resample to 16,000 Hz if needed
         if framerate != 16000 and len(samples) > 0:
@@ -207,10 +224,13 @@ class AudioService:
 
 
 _audio_service: Optional[AudioService] = None
+_audio_service_lock = threading.Lock()
 
 
 def get_audio_service() -> AudioService:
     global _audio_service
     if _audio_service is None:
-        _audio_service = AudioService()
+        with _audio_service_lock:
+            if _audio_service is None:
+                _audio_service = AudioService()
     return _audio_service

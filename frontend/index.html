@@ -3,11 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI Research Assistant — Grounded RAG</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M9 9.5A2.5 2.5 0 0 1 11.5 7H16v18l-4.5-1.5A2.5 2.5 0 0 0 9 23.5V9.5Zm14 0A2.5 2.5 0 0 0 20.5 7H16v18l4.5-1.5A2.5 2.5 0 0 1 23 23.5V9.5Z' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
+    <title>Understand Research — Evidence-Grounded Academic Intelligence</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('ur-theme');
+          if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-slate-50 text-slate-900 antialiased min-h-screen">
+  <body class="bg-[#f8f9fa] dark:bg-[#060608] text-zinc-900 dark:text-zinc-100 antialiased min-h-screen">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

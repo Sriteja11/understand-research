@@ -1,5 +1,9 @@
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+class SessionCreateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+
 
 class MessageResponse(BaseModel):
     id: str

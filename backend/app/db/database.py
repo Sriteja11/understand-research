@@ -4,6 +4,17 @@ from pathlib import Path
 from contextlib import contextmanager
 from backend.app.config import settings
 
+DEFAULT_SESSION_TITLES = ("New Research Session", "New Inquiry")
+
+
+def format_session_title(content: str, fallback: str = "New Research Session") -> str:
+    """Derive a concise single-line session title from the first user query."""
+    clean = " ".join((content or "").split())
+    if not clean:
+        return fallback
+    return clean[:57] + "..." if len(clean) > 60 else clean
+
+
 def get_db_path() -> Path:
     p = settings.resolve_path(settings.sqlite_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -12,8 +23,10 @@ def get_db_path() -> Path:
 @contextmanager
 def get_db_connection():
     path = get_db_path()
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA foreign_keys = ON")
     try:
         yield conn
         conn.commit()
@@ -25,6 +38,11 @@ def get_db_connection():
 
 def init_db():
     with get_db_connection() as conn:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
         cursor = conn.cursor()
         cursor.executescript("""
         CREATE TABLE IF NOT EXISTS sessions (
@@ -52,6 +70,7 @@ def init_db():
             file_size INTEGER DEFAULT 0,
             status TEXT NOT NULL,
             is_seed INTEGER DEFAULT 0,
+            content_hash TEXT,
             error TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -84,4 +103,36 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         """)
+
+        # Idempotent schema migrations for pre-existing SQLite databases
+        doc_columns = {
+            row["name"]
+            for row in cursor.execute("PRAGMA table_info(documents)").fetchall()
+        }
+        if "content_hash" not in doc_columns:
+            cursor.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT")
+
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_content_hash ON documents(content_hash)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_created_at ON documents(created_at DESC)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_indexing_jobs_document_id ON indexing_jobs(document_id, started_at)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, created_at)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC)"
+        )
+        # Clean up legacy empty eval sessions left by older benchmark runs
+        cursor.execute(
+            """
+            DELETE FROM sessions
+            WHERE id LIKE 'eval_sess_%'
+              AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)
+            """
+        )
 

@@ -8,6 +8,7 @@ class DocumentResponse(BaseModel):
     file_size: int
     status: str
     is_seed: bool
+    content_hash: Optional[str] = None
     error: Optional[str] = None
     created_at: str
     updated_at: str
@@ -19,6 +20,8 @@ class DocumentUploadResponse(BaseModel):
     status: str
     job_id: str
     message: str
+    content_hash: Optional[str] = None
+    duplicate: bool = False
 
 
 class IndexingStatusResponse(BaseModel):

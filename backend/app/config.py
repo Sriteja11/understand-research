@@ -36,7 +36,7 @@ class Settings(BaseSettings):
 
     # Retrieval Settings
     retrieval_top_k: int = 10
-    rerank_top_k: int = 4
+    rerank_top_k: int = 6
     relevance_threshold: float = 0.20
 
     # Chunking Settings
@@ -59,10 +59,28 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
+
+def is_placeholder_secret(value: str | None) -> bool:
+    """Return True if a configured API key or secret is an unset template placeholder."""
+    if not value:
+        return True
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    lower = cleaned.lower()
+    if lower in {"pk-lf-...", "sk-lf-...", "changeme", "none", "null"}:
+        return True
+    if lower.startswith("your_") and lower.endswith("_here"):
+        return True
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return True
+    return False
+
+
 # Ensure Langfuse environment variables are populated for SDK and CLI consistency
-if settings.langfuse_public_key:
+if not is_placeholder_secret(settings.langfuse_public_key):
     os.environ["LANGFUSE_PUBLIC_KEY"] = settings.langfuse_public_key
-if settings.langfuse_secret_key:
+if not is_placeholder_secret(settings.langfuse_secret_key):
     os.environ["LANGFUSE_SECRET_KEY"] = settings.langfuse_secret_key
 if settings.langfuse_base_url:
     os.environ["LANGFUSE_BASE_URL"] = settings.langfuse_base_url

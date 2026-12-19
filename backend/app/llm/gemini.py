@@ -61,19 +61,21 @@ class GeminiProvider(LLMProvider):
 
         max_retries = 3
         for attempt in range(max_retries):
+            yielded_any = False
             try:
                 async for chunk in await self.client.aio.models.generate_content_stream(
                     model=self.model,
                     contents=prompt,
                     config=config
                 ):
-                    text = chunk.text
+                    text = getattr(chunk, "text", None)
                     if text:
+                        yielded_any = True
                         yield text
                 return
             except ClientError as e:
                 err_text = str(e)
-                if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+                if not yielded_any and ("429" in err_text or "RESOURCE_EXHAUSTED" in err_text):
                     if attempt < max_retries - 1:
                         wait_sec = await self._extract_retry_delay(err_text)
                         print(f"Rate limited (429). Waiting {wait_sec:.1f}s before stream retry...")

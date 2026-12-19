@@ -8,6 +8,7 @@ export class AudioRecorder {
   private audioContext: AudioContext | null = null;
   private processor: ScriptProcessorNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
+  private muteGain: GainNode | null = null;
   private pcmChunks: Float32Array[] = [];
   private isRecording: boolean = false;
   private analyser: AnalyserNode | null = null;
@@ -20,44 +21,56 @@ export class AudioRecorder {
       throw new Error('Audio recording is not supported in this browser.');
     }
 
-    this.mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-    });
+    try {
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
 
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-    this.audioContext = new AudioContextClass();
+      const AudioContextClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.audioContext = new AudioContextClass();
+      if (this.audioContext.state === 'suspended') {
+        await this.audioContext.resume();
+      }
 
-    this.source = this.audioContext.createMediaStreamSource(this.mediaStream);
-    this.analyser = this.audioContext.createAnalyser();
-    this.analyser.fftSize = 256;
-    this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
+      this.source = this.audioContext.createMediaStreamSource(this.mediaStream);
+      this.analyser = this.audioContext.createAnalyser();
+      this.analyser.fftSize = 256;
+      this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
 
-    // ScriptProcessor with buffer size 4096 (1 input channel, 1 output channel)
-    this.processor = this.audioContext.createScriptProcessor(4096, 1, 1);
-    this.pcmChunks = [];
+      // ScriptProcessor with buffer size 4096 (1 input channel, 1 output channel)
+      this.processor = this.audioContext.createScriptProcessor(4096, 1, 1);
+      // Route through a zero-gain node so onaudioprocess runs without speaker feedback
+      this.muteGain = this.audioContext.createGain();
+      this.muteGain.gain.value = 0;
+      this.pcmChunks = [];
 
-    this.processor.onaudioprocess = (e) => {
-      if (!this.isRecording) return;
-      const inputBuffer = e.inputBuffer.getChannelData(0);
-      // Copy slice of input channel
-      this.pcmChunks.push(new Float32Array(inputBuffer));
-    };
+      this.processor.onaudioprocess = (e) => {
+        if (!this.isRecording) return;
+        const inputBuffer = e.inputBuffer.getChannelData(0);
+        this.pcmChunks.push(new Float32Array(inputBuffer));
+      };
 
-    this.source.connect(this.analyser);
-    this.analyser.connect(this.processor);
-    this.processor.connect(this.audioContext.destination);
+      this.source.connect(this.analyser);
+      this.analyser.connect(this.processor);
+      this.processor.connect(this.muteGain);
+      this.muteGain.connect(this.audioContext.destination);
 
-    this.isRecording = true;
+      this.isRecording = true;
+    } catch (err) {
+      await this.cleanupResources();
+      this.pcmChunks = [];
+      throw err;
+    }
   }
 
   getAudioLevel(): number {
     if (!this.analyser || !this.dataArray || !this.isRecording) return 0;
-    this.analyser.getByteFrequencyData(this.dataArray as any);
+    this.analyser.getByteFrequencyData(this.dataArray as Uint8Array<ArrayBuffer>);
     let sum = 0;
     for (let i = 0; i < this.dataArray.length; i++) {
       sum += this.dataArray[i];
@@ -65,17 +78,17 @@ export class AudioRecorder {
     return Math.min(1, (sum / this.dataArray.length) / 128);
   }
 
-  async stop(): Promise<Blob> {
-    if (!this.isRecording) {
-      throw new Error('Not recording.');
-    }
+  private async cleanupResources(): Promise<number> {
+    const currentSampleRate = this.audioContext ? this.audioContext.sampleRate : 44100;
 
-    this.isRecording = false;
-
-    // Disconnect audio nodes
     if (this.processor) {
+      this.processor.onaudioprocess = null;
       this.processor.disconnect();
       this.processor = null;
+    }
+    if (this.muteGain) {
+      this.muteGain.disconnect();
+      this.muteGain = null;
     }
     if (this.analyser) {
       this.analyser.disconnect();
@@ -85,19 +98,28 @@ export class AudioRecorder {
       this.source.disconnect();
       this.source = null;
     }
-
-    const currentSampleRate = this.audioContext ? this.audioContext.sampleRate : 44100;
+    this.dataArray = null;
 
     if (this.audioContext && this.audioContext.state !== 'closed') {
-      await this.audioContext.close();
+      await this.audioContext.close().catch(() => {});
       this.audioContext = null;
     }
 
-    // Stop all media tracks
     if (this.mediaStream) {
       this.mediaStream.getTracks().forEach((track) => track.stop());
       this.mediaStream = null;
     }
+
+    return currentSampleRate;
+  }
+
+  async stop(): Promise<Blob> {
+    if (!this.isRecording) {
+      throw new Error('Not recording.');
+    }
+
+    this.isRecording = false;
+    const currentSampleRate = await this.cleanupResources();
 
     // Merge recorded PCM chunks into single Float32Array
     let totalLength = 0;
@@ -128,27 +150,7 @@ export class AudioRecorder {
   cancel(): void {
     this.isRecording = false;
     this.pcmChunks = [];
-
-    if (this.processor) {
-      this.processor.disconnect();
-      this.processor = null;
-    }
-    if (this.analyser) {
-      this.analyser.disconnect();
-      this.analyser = null;
-    }
-    if (this.source) {
-      this.source.disconnect();
-      this.source = null;
-    }
-    if (this.audioContext && this.audioContext.state !== 'closed') {
-      this.audioContext.close().catch(() => {});
-      this.audioContext = null;
-    }
-    if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach((track) => track.stop());
-      this.mediaStream = null;
-    }
+    void this.cleanupResources();
   }
 
   get recording(): boolean {

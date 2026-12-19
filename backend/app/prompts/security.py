@@ -21,3 +21,13 @@ def scan_for_injection(text: str) -> bool:
             return True
     return False
 
+
+def sanitize_boundary_tags(text: str) -> str:
+    """Escape XML boundary tags in untrusted text to prevent prompt fence breakout."""
+    return (
+        text.replace("<retrieved_evidence>", "&lt;retrieved_evidence&gt;")
+        .replace("</retrieved_evidence>", "&lt;/retrieved_evidence&gt;")
+        .replace("<system>", "&lt;system&gt;")
+        .replace("</system>", "&lt;/system&gt;")
+    )
+

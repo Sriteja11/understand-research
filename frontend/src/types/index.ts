@@ -21,7 +21,10 @@ export interface Message {
   citations?: Citation[];
   grounded?: boolean;
   latency_ms?: number;
+  trace_id?: string | null;
   isStreaming?: boolean;
+  isError?: boolean;
+  isStopped?: boolean;
 }
 
 export interface Session {
@@ -38,10 +41,29 @@ export interface DocumentItem {
   file_size: number;
   status: string;
   is_seed: boolean;
+  content_hash?: string | null;
   error?: string | null;
   progress?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface DocumentUploadResponse {
+  document_id: string;
+  filename: string;
+  status: string;
+  job_id: string;
+  message: string;
+  content_hash?: string | null;
+  duplicate: boolean;
+}
+
+export interface IndexingStatusResponse {
+  document_id: string;
+  job_id: string;
+  status: string;
+  progress: number;
+  error?: string | null;
 }
 
 export interface EvaluationResult {
@@ -55,7 +77,7 @@ export interface EvaluationResult {
   grounded: boolean;
   refusal_correct: boolean;
   latency_ms: number;
-  answer_preview: string;
+  answer_preview: string | null;
   created_at: string;
 }
 

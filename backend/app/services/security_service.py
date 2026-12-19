@@ -1,6 +1,6 @@
-import html
-from typing import Dict, Any, List
-from backend.app.prompts.security import scan_for_injection
+import threading
+from typing import Dict, Any
+from backend.app.prompts.security import scan_for_injection, sanitize_boundary_tags
 from backend.app.config import settings
 
 class SecurityService:
@@ -25,18 +25,18 @@ class SecurityService:
 
     def sanitize_untrusted_text(self, text: str) -> str:
         """Escape boundary tokens that could break XML fences."""
-        escaped = text.replace("<retrieved_evidence>", "&lt;retrieved_evidence&gt;")
-        escaped = escaped.replace("</retrieved_evidence>", "&lt;/retrieved_evidence&gt;")
-        escaped = escaped.replace("<system>", "&lt;system&gt;")
-        escaped = escaped.replace("</system>", "&lt;/system&gt;")
-        return escaped
+        return sanitize_boundary_tags(text)
 
 
 _default_security_service = None
+_security_lock = threading.Lock()
+
 
 def get_security_service() -> SecurityService:
     global _default_security_service
     if _default_security_service is None:
-        _default_security_service = SecurityService()
+        with _security_lock:
+            if _default_security_service is None:
+                _default_security_service = SecurityService()
     return _default_security_service
 

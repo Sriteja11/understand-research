@@ -1,3 +1,4 @@
+import asyncio
 from typing import Optional
 from fastapi import APIRouter, Query, HTTPException
 from backend.app.schemas.evaluation import EvaluationSummaryResponse
@@ -9,13 +10,13 @@ router = APIRouter(prefix="/evaluation", tags=["evaluation"])
 async def get_evaluation_results():
     """Retrieve latest evaluation metrics and test results."""
     eval_service = get_evaluation_service()
-    data = eval_service.get_latest_results()
+    data = await asyncio.to_thread(eval_service.get_latest_results)
     if not data:
         return None
     return EvaluationSummaryResponse(**data)
 
 @router.post("/run", response_model=EvaluationSummaryResponse)
-async def run_evaluation(limit: Optional[int] = Query(None, description="Optional limit of test cases")):
+async def run_evaluation(limit: Optional[int] = Query(None, ge=1, description="Optional limit of test cases")):
     """Run evaluation suite against benchmark dataset."""
     eval_service = get_evaluation_service()
     try:

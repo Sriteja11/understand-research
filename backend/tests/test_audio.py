@@ -92,3 +92,40 @@ def test_audio_transcribe_invalid_data():
     files = {"file": ("corrupt.wav", b"not-a-wav-file", "audio/wav")}
     res = client.post("/audio/transcribe", files=files)
     assert res.status_code == 400
+
+
+def test_audio_transcribe_empty_and_zero_sample_return_400():
+    client = TestClient(app)
+    # 0-byte payload must return 400 (not 500)
+    empty_res = client.post(
+        "/audio/transcribe",
+        files={"file": ("empty.wav", b"", "audio/wav")},
+    )
+    assert empty_res.status_code == 400
+    assert "empty" in empty_res.json()["detail"].lower()
+
+    # Valid WAV header with 0 audio frames must return 400
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"")
+    zero_res = client.post(
+        "/audio/transcribe",
+        files={"file": ("zero.wav", buf.getvalue(), "audio/wav")},
+    )
+    assert zero_res.status_code == 400
+
+
+def test_audio_transcribe_oversized_rejected(monkeypatch):
+    from backend.app.config import settings
+    monkeypatch.setattr(settings, "max_upload_size_mb", 0.001)
+    client = TestClient(app)
+    wav_bytes = create_sine_wav(sample_rate=16000, channels=1, duration_s=0.5)
+    res = client.post(
+        "/audio/transcribe",
+        files={"file": ("too_big.wav", wav_bytes, "audio/wav")},
+    )
+    assert res.status_code == 400
+    assert "exceeds maximum allowed" in res.json()["detail"]

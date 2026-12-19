@@ -3,11 +3,22 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+          'vendor-markdown': ['react-markdown', 'remark-gfm', 'remark-math', 'rehype-katex', 'katex'],
+          'vendor-icons': ['lucide-react'],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {
       '/chat': {
-        target: 'http://localhost:8000',
+        target: 'http://127.0.0.1:8000',
         bypass: (req) => {
           if (req.headers.accept?.includes('text/html')) {
             return '/index.html';
@@ -15,7 +26,7 @@ export default defineConfig({
         },
       },
       '/documents': {
-        target: 'http://localhost:8000',
+        target: 'http://127.0.0.1:8000',
         bypass: (req) => {
           if (req.headers.accept?.includes('text/html')) {
             return '/index.html';
@@ -23,7 +34,7 @@ export default defineConfig({
         },
       },
       '/sessions': {
-        target: 'http://localhost:8000',
+        target: 'http://127.0.0.1:8000',
         bypass: (req) => {
           if (req.headers.accept?.includes('text/html')) {
             return '/index.html';
@@ -31,15 +42,15 @@ export default defineConfig({
         },
       },
       '/evaluation': {
-        target: 'http://localhost:8000',
+        target: 'http://127.0.0.1:8000',
         bypass: (req) => {
           if (req.headers.accept?.includes('text/html')) {
             return '/index.html';
           }
         },
       },
-      '/health': 'http://localhost:8000',
+      '/audio': 'http://127.0.0.1:8000',
+      '/health': 'http://127.0.0.1:8000',
     },
   },
 });
-

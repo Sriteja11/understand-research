@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import threading
 from typing import List
 from sentence_transformers import SentenceTransformer
 from backend.app.config import settings
@@ -18,8 +19,11 @@ class LocalSentenceTransformerEmbedder(EmbeddingProvider):
 
     def __init__(self, model_name: str = None):
         self.model_name = model_name or settings.embedding_model
-        # Load local model
-        self.model = SentenceTransformer(self.model_name)
+        # Prefer local HF cache to avoid slow network checks on startup
+        try:
+            self.model = SentenceTransformer(self.model_name, local_files_only=True)
+        except (OSError, TypeError):
+            self.model = SentenceTransformer(self.model_name)
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         if not texts:
@@ -33,10 +37,14 @@ class LocalSentenceTransformerEmbedder(EmbeddingProvider):
 
 
 _default_embedder = None
+_embedder_lock = threading.Lock()
+
 
 def get_embedding_provider() -> EmbeddingProvider:
     global _default_embedder
     if _default_embedder is None:
-        _default_embedder = LocalSentenceTransformerEmbedder()
+        with _embedder_lock:
+            if _default_embedder is None:
+                _default_embedder = LocalSentenceTransformerEmbedder()
     return _default_embedder
 

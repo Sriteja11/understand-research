@@ -1,10 +1,10 @@
 import os
 import json
 import asyncio
-from typing import AsyncIterator, List
+from typing import AsyncIterator
 import httpx
 from backend.app.llm.base import LLMProvider
-from backend.app.config import settings
+from backend.app.config import settings, is_placeholder_secret
 
 # Fallback sequence of robust free models on OpenRouter
 DEFAULT_FREE_MODELS = [
@@ -19,7 +19,7 @@ class OpenRouterProvider(LLMProvider):
 
     def __init__(self, api_key: str = None, model: str = None, base_url: str = None):
         self.api_key = api_key or settings.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY", "")
-        if not self.api_key:
+        if is_placeholder_secret(self.api_key):
             raise ValueError(
                 "OPENROUTER_API_KEY is not set. Set OPENROUTER_API_KEY in .env or switch LLM_PROVIDER."
             )
@@ -40,15 +40,21 @@ class OpenRouterProvider(LLMProvider):
             "Content-Type": "application/json"
         }
 
-    async def generate(self, prompt: str, system_prompt: str = "") -> str:
+    @staticmethod
+    def _build_messages(prompt: str, system_prompt: str = "") -> list[dict[str, str]]:
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
+        return messages
 
-        last_error = None
-        for model in self.candidate_models:
-            for attempt in range(2):
+    async def generate(self, prompt: str, system_prompt: str = "") -> str:
+        messages = self._build_messages(prompt, system_prompt)
+        last_error: Exception | None = None
+        timeout = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for model in self.candidate_models:
                 try:
                     payload = {
                         "model": model,
@@ -57,78 +63,101 @@ class OpenRouterProvider(LLMProvider):
                         "top_p": 0.9,
                         "stream": False
                     }
-                    async with httpx.AsyncClient(timeout=90.0) as client:
-                        resp = await client.post(
-                            f"{self.base_url}/chat/completions",
-                            headers=self._get_headers(),
-                            json=payload
+                    resp = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=self._get_headers(),
+                        json=payload
+                    )
+                    if resp.status_code in (401, 403):
+                        raise PermissionError(
+                            f"OpenRouter authentication failed (HTTP {resp.status_code}). Check OPENROUTER_API_KEY."
                         )
-                        if resp.status_code == 429:
-                            await asyncio.sleep(2.0 * (attempt + 1))
-                            continue
-                        resp.raise_for_status()
-                        data = resp.json()
-                        content = data["choices"][0]["message"]["content"]
-                        if content:
-                            return content.strip()
+                    if resp.status_code == 429:
+                        last_error = RuntimeError(f"Rate limited (429) on model {model}")
+                        await asyncio.sleep(0.25)
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get("error"):
+                        raise RuntimeError(f"OpenRouter API error ({model}): {data['error']}")
+                    choices = data.get("choices") or []
+                    content = choices[0].get("message", {}).get("content", "") if choices else ""
+                    if content and content.strip():
+                        return content.strip()
+                    last_error = RuntimeError(f"Empty response returned by model {model}")
+                except PermissionError:
+                    raise
                 except Exception as e:
                     last_error = e
-                    await asyncio.sleep(1.0)
                     continue
 
         raise RuntimeError(f"OpenRouter generation failed across all models: {last_error}")
 
     async def stream(self, prompt: str, system_prompt: str = "") -> AsyncIterator[str]:
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        messages = self._build_messages(prompt, system_prompt)
+        last_error: Exception | None = None
+        timeout = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
 
-        last_error = None
-        for model in self.candidate_models:
-            try:
-                payload = {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": 0.1,
-                    "top_p": 0.9,
-                    "stream": True
-                }
-                async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for model in self.candidate_models:
+                yielded_any = False
+                try:
+                    payload = {
+                        "model": model,
+                        "messages": messages,
+                        "temperature": 0.1,
+                        "top_p": 0.9,
+                        "stream": True
+                    }
                     async with client.stream(
                         "POST",
                         f"{self.base_url}/chat/completions",
                         headers=self._get_headers(),
                         json=payload
                     ) as response:
+                        if response.status_code in (401, 403):
+                            raise PermissionError(
+                                f"OpenRouter authentication failed (HTTP {response.status_code}). Check OPENROUTER_API_KEY."
+                            )
                         if response.status_code == 429:
-                            await asyncio.sleep(2.0)
+                            last_error = RuntimeError(f"Rate limited (429) on model {model}")
+                            await asyncio.sleep(0.25)
                             continue
                         response.raise_for_status()
 
-                        yielded_any = False
                         async for line in response.aiter_lines():
                             if not line:
                                 continue
-                            if line.startswith("data: "):
-                                data_str = line[6:].strip()
+                            if line.startswith("data:"):
+                                data_str = line[5:].strip()
                                 if data_str == "[DONE]":
                                     break
                                 try:
                                     parsed = json.loads(data_str)
-                                    delta = parsed["choices"][0].get("delta", {})
-                                    token = delta.get("content", "")
-                                    if token:
-                                        yielded_any = True
-                                        yield token
-                                except Exception:
+                                except json.JSONDecodeError:
                                     continue
+                                if isinstance(parsed, dict) and parsed.get("error"):
+                                    raise RuntimeError(f"OpenRouter stream error ({model}): {parsed['error']}")
+                                choices = parsed.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+                                token = delta.get("content") or ""
+                                if token:
+                                    yielded_any = True
+                                    yield token
                         if yielded_any:
                             return
-            except Exception as e:
-                last_error = e
-                continue
+                        last_error = RuntimeError(f"Empty stream returned by model {model}")
+                except PermissionError:
+                    raise
+                except Exception as e:
+                    last_error = e
+                    if yielded_any:
+                        raise RuntimeError(f"OpenRouter stream interrupted ({model}): {e}") from e
+                    continue
 
-        if last_error:
-            raise RuntimeError(f"OpenRouter streaming failed across all candidate models: {last_error}")
+        raise RuntimeError(
+            f"OpenRouter streaming failed across all candidate models: {last_error or 'no content returned'}"
+        )
 

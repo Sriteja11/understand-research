@@ -28,6 +28,8 @@ class OllamaProvider(LLMProvider):
                 response = await client.post(url, json=payload)
                 response.raise_for_status()
                 data = response.json()
+                if isinstance(data, dict) and data.get("error"):
+                    raise RuntimeError(f"Ollama error: {data['error']}")
                 return data.get("response", "")
             except httpx.ConnectError:
                 raise RuntimeError(
@@ -56,6 +58,8 @@ class OllamaProvider(LLMProvider):
                             continue
                         try:
                             item = json.loads(line)
+                            if isinstance(item, dict) and item.get("error"):
+                                raise RuntimeError(f"Ollama stream error: {item['error']}")
                             token = item.get("response", "")
                             if token:
                                 yield token

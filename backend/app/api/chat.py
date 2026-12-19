@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from backend.app.schemas.chat import ChatRequest, ChatResponse, ChatFeedbackRequest
@@ -49,13 +50,18 @@ async def chat_sync_endpoint(request: ChatRequest):
 async def chat_feedback_endpoint(request: ChatFeedbackRequest):
     """Record user feedback score (e.g. thumbs up/down, quality rating) against a Langfuse trace."""
     from backend.app.observability import record_score, flush_traces
-    success = record_score(
-        trace_id=request.trace_id,
-        name=request.name,
-        value=request.value,
-        comment=request.comment
-    )
-    flush_traces()
+
+    def _submit_feedback() -> bool:
+        ok = record_score(
+            trace_id=request.trace_id,
+            name=request.name,
+            value=request.value,
+            comment=request.comment
+        )
+        flush_traces()
+        return ok
+
+    success = await asyncio.to_thread(_submit_feedback)
     return {
         "status": "success" if success else "skipped",
         "trace_id": request.trace_id,

@@ -1,5 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Mic, MicOff, Square, X, Loader2, Upload, Sparkles, Volume2 } from 'lucide-react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { Mic, Square, X, Loader2, Upload, Globe } from 'lucide-react';
 import { AudioRecorder } from '../utils/audioRecorder';
 import { transcribeAudio, getAudioStatus } from '../api/audio';
 import { AudioTranscriptionResponse, AudioStatusResponse } from '../types';
@@ -9,7 +9,20 @@ interface AudioInputProps {
   disabled?: boolean;
 }
 
+const LANGUAGE_NAMES: Record<string, string> = {
+  en: 'English',
+  de: 'German',
+  fr: 'French',
+  es: 'Spanish',
+  it: 'Italian',
+  nl: 'Dutch',
+  pl: 'Polish',
+};
+
+const MAX_RECORDING_SECONDS = 30;
+
 export const AudioInput: React.FC<AudioInputProps> = ({ onTranscription, disabled = false }) => {
+  const [isRequestingPermission, setIsRequestingPermission] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -23,103 +36,185 @@ export const AudioInput: React.FC<AudioInputProps> = ({ onTranscription, disable
   const timerRef = useRef<number | null>(null);
   const levelIntervalRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const langPopoverRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef(true);
+  const isRecordingRef = useRef(false);
+  const recordingAttemptRef = useRef(0);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
 
-  // Fetch Whistle engine status on mount
-  useEffect(() => {
-    getAudioStatus()
-      .then((st) => setStatus(st))
-      .catch((err) => console.warn('Could not fetch audio status:', err));
-  }, []);
+  const isAudioUnavailable = status !== null && !status.available;
 
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (levelIntervalRef.current) clearInterval(levelIntervalRef.current);
-      if (recorderRef.current) recorderRef.current.cancel();
-    };
-  }, []);
-
-  const startRecording = async () => {
-    if (disabled || isProcessing) return;
-    setErrorMsg(null);
-
-    try {
-      const recorder = new AudioRecorder();
-      recorderRef.current = recorder;
-      await recorder.start();
-
-      setIsRecording(true);
-      setRecordingSeconds(0);
-
-      // 1-second interval timer (max 30s per Whistle model)
-      timerRef.current = window.setInterval(() => {
-        setRecordingSeconds((prev) => {
-          if (prev >= 29) {
-            // Auto-stop at 30 seconds
-            stopAndTranscribe();
-            return 30;
-          }
-          return prev + 1;
-        });
-      }, 1000);
-
-      // Audio level polling for waveform pulse
-      levelIntervalRef.current = window.setInterval(() => {
-        if (recorderRef.current) {
-          setAudioLevel(recorderRef.current.getAudioLevel());
-        }
-      }, 100);
-    } catch (err: any) {
-      console.error('Failed to start recording:', err);
-      setErrorMsg(err.message || 'Microphone access denied or unavailable.');
-      setIsRecording(false);
+  const clearTimers = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
     }
-  };
+    if (levelIntervalRef.current !== null) {
+      window.clearInterval(levelIntervalRef.current);
+      levelIntervalRef.current = null;
+    }
+  }, []);
 
-  const stopAndTranscribe = async () => {
-    if (!recorderRef.current || !isRecording) return;
+  useEffect(() => {
+    isMountedRef.current = true;
+    const controller = new AbortController();
 
-    if (timerRef.current) clearInterval(timerRef.current);
-    if (levelIntervalRef.current) clearInterval(levelIntervalRef.current);
+    getAudioStatus(controller.signal)
+      .then((st) => {
+        if (isMountedRef.current) setStatus(st);
+      })
+      .catch(() => {
+        // Optional feature; ignore unavailable/aborted status fetch
+      });
+
+    return () => {
+      isMountedRef.current = false;
+      recordingAttemptRef.current += 1;
+      controller.abort();
+      transcribeAbortRef.current?.abort();
+      clearTimers();
+      isRecordingRef.current = false;
+      if (recorderRef.current) {
+        recorderRef.current.cancel();
+        recorderRef.current = null;
+      }
+    };
+  }, [clearTimers]);
+
+  useEffect(() => {
+    if (!showLanguageSelect) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (langPopoverRef.current && !langPopoverRef.current.contains(e.target as Node)) {
+        setShowLanguageSelect(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showLanguageSelect]);
+
+  const stopAndTranscribe = useCallback(async () => {
+    if (!recorderRef.current || !isRecordingRef.current) return;
+
+    isRecordingRef.current = false;
+    clearTimers();
+
+    const activeRecorder = recorderRef.current;
+    recorderRef.current = null;
 
     setIsRecording(false);
     setIsProcessing(true);
     setErrorMsg(null);
 
-    try {
-      const wavBlob = await recorderRef.current.stop();
-      recorderRef.current = null;
+    transcribeAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
 
-      const resp = await transcribeAudio(wavBlob, {
-        language: selectedLanguage || undefined,
-        wordTimestamps: true,
-      });
+    try {
+      const wavBlob = await activeRecorder.stop();
+      if (!isMountedRef.current || controller.signal.aborted) return;
+
+      const resp = await transcribeAudio(
+        wavBlob,
+        {
+          language: selectedLanguage || undefined,
+          wordTimestamps: true,
+        },
+        controller.signal
+      );
+
+      if (!isMountedRef.current || controller.signal.aborted) return;
 
       if (resp.silence || !resp.text.trim()) {
-        setErrorMsg('Silence detected. No speech was recognized.');
+        setErrorMsg('No speech detected. Try speaking again.');
       } else {
         onTranscription(resp.text, resp);
       }
-    } catch (err: any) {
-      console.error('Transcription error:', err);
-      setErrorMsg(err.message || 'Transcription failed.');
+    } catch (err: unknown) {
+      if (!isMountedRef.current || controller.signal.aborted) return;
+      const msg = err instanceof Error ? err.message : 'Transcription failed.';
+      setErrorMsg(msg || 'Transcription failed.');
     } finally {
-      setIsProcessing(false);
+      if (transcribeAbortRef.current === controller) {
+        transcribeAbortRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsProcessing(false);
+        setRecordingSeconds(0);
+        setAudioLevel(0);
+      }
+    }
+  }, [clearTimers, onTranscription, selectedLanguage]);
+
+  // Automatically stop & transcribe cleanly when reaching the 30s Whistle cap
+  useEffect(() => {
+    if (isRecording && recordingSeconds >= MAX_RECORDING_SECONDS) {
+      void stopAndTranscribe();
+    }
+  }, [isRecording, recordingSeconds, stopAndTranscribe]);
+
+  const startRecording = async () => {
+    if (disabled || isProcessing || isRequestingPermission || isRecordingRef.current) return;
+    if (isAudioUnavailable) {
+      setErrorMsg('Speech-to-text service is unavailable.');
+      return;
+    }
+
+    setErrorMsg(null);
+    setShowLanguageSelect(false);
+    setIsRequestingPermission(true);
+
+    const attemptId = ++recordingAttemptRef.current;
+    const recorder = new AudioRecorder();
+    recorderRef.current = recorder;
+
+    try {
+      await recorder.start();
+
+      // Guard against unmount or cancel while getUserMedia permission prompt was pending
+      if (!isMountedRef.current || attemptId !== recordingAttemptRef.current) {
+        recorder.cancel();
+        if (recorderRef.current === recorder) recorderRef.current = null;
+        return;
+      }
+
+      isRecordingRef.current = true;
+      setIsRequestingPermission(false);
+      setIsRecording(true);
       setRecordingSeconds(0);
-      setAudioLevel(0);
+
+      timerRef.current = window.setInterval(() => {
+        setRecordingSeconds((prev) => Math.min(MAX_RECORDING_SECONDS, prev + 1));
+      }, 1000);
+
+      levelIntervalRef.current = window.setInterval(() => {
+        if (recorderRef.current && isRecordingRef.current) {
+          setAudioLevel(recorderRef.current.getAudioLevel());
+        }
+      }, 100);
+    } catch (err: unknown) {
+      recorder.cancel();
+      if (recorderRef.current === recorder) recorderRef.current = null;
+      isRecordingRef.current = false;
+      if (isMountedRef.current) {
+        const msg = err instanceof Error ? err.message : 'Microphone access denied or unavailable.';
+        setErrorMsg(msg || 'Microphone access denied or unavailable.');
+        setIsRequestingPermission(false);
+        setIsRecording(false);
+      }
     }
   };
 
   const cancelRecording = () => {
-    if (timerRef.current) clearInterval(timerRef.current);
-    if (levelIntervalRef.current) clearInterval(levelIntervalRef.current);
+    recordingAttemptRef.current += 1;
+    isRecordingRef.current = false;
+    clearTimers();
 
     if (recorderRef.current) {
       recorderRef.current.cancel();
       recorderRef.current = null;
     }
 
+    setIsRequestingPermission(false);
     setIsRecording(false);
     setRecordingSeconds(0);
     setAudioLevel(0);
@@ -129,33 +224,54 @@ export const AudioInput: React.FC<AudioInputProps> = ({ onTranscription, disable
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (isAudioUnavailable) {
+      setErrorMsg('Speech-to-text service is unavailable.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
 
     setIsProcessing(true);
     setErrorMsg(null);
+    setShowLanguageSelect(false);
+
+    transcribeAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
 
     try {
-      const resp = await transcribeAudio(file, {
-        language: selectedLanguage || undefined,
-        wordTimestamps: true,
-      });
+      const resp = await transcribeAudio(
+        file,
+        {
+          language: selectedLanguage || undefined,
+          wordTimestamps: true,
+        },
+        controller.signal
+      );
+
+      if (!isMountedRef.current || controller.signal.aborted) return;
 
       if (resp.silence || !resp.text.trim()) {
-        setErrorMsg('Silence detected or empty audio clip.');
+        setErrorMsg('No speech found in audio file.');
       } else {
         onTranscription(resp.text, resp);
       }
-    } catch (err: any) {
-      console.error('File transcription error:', err);
-      setErrorMsg(err.message || 'Failed to transcribe uploaded audio file.');
+    } catch (err: unknown) {
+      if (!isMountedRef.current || controller.signal.aborted) return;
+      const msg = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
+      setErrorMsg(msg || 'Failed to transcribe audio file.');
     } finally {
-      setIsProcessing(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (transcribeAbortRef.current === controller) {
+        transcribeAbortRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsProcessing(false);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
     }
   };
 
   return (
     <div className="relative flex items-center">
-      {/* Hidden file input for WAV uploads */}
       <input
         ref={fileInputRef}
         type="file"
@@ -164,29 +280,41 @@ export const AudioInput: React.FC<AudioInputProps> = ({ onTranscription, disable
         className="hidden"
       />
 
-      {/* Active Recording Overlay Bar */}
-      {isRecording ? (
-        <div className="flex items-center space-x-2 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5 shadow-sm text-xs text-red-700 animate-fadeIn">
+      {isRequestingPermission ? (
+        <div className="flex items-center space-x-1.5 px-2.5 py-1.5 bg-amber-500/10 border border-amber-500/25 rounded-lg text-amber-700 dark:text-amber-300 text-xs animate-fadeIn">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span className="text-[11px] font-medium whitespace-nowrap">Requesting microphone…</span>
+          <button
+            type="button"
+            onClick={cancelRecording}
+            className="p-0.5 hover:bg-amber-500/15 rounded text-amber-600 dark:text-amber-300 transition-colors"
+            aria-label="Cancel microphone request"
+            title="Cancel"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      ) : isRecording ? (
+        <div className="flex items-center space-x-2 bg-rose-500/10 dark:bg-rose-500/15 border border-rose-500/30 rounded-lg px-2.5 py-1 text-xs text-rose-600 dark:text-rose-300 animate-fadeIn">
           <div className="relative flex items-center justify-center">
             <span
-              className="w-2.5 h-2.5 rounded-full bg-red-600 animate-ping absolute"
-              style={{ opacity: 0.4 + audioLevel * 0.6 }}
+              className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping absolute"
+              style={{ opacity: 0.35 + audioLevel * 0.6 }}
             />
-            <span className="w-2 h-2 rounded-full bg-red-600" />
+            <span className="w-2 h-2 rounded-full bg-rose-500" />
           </div>
 
-          <span className="font-mono font-medium">
-            00:{recordingSeconds < 10 ? `0${recordingSeconds}` : recordingSeconds} / 00:30
+          <span className="font-mono text-[11px] font-medium tabular-nums">
+            0:{recordingSeconds < 10 ? `0${recordingSeconds}` : recordingSeconds}
           </span>
 
-          {/* Simple dynamic audio meter bars */}
-          <div className="flex items-center space-x-0.5 h-3">
-            {[0.2, 0.5, 0.8, 0.4, 0.9, 0.6].map((scale, i) => (
+          <div className="hidden sm:flex items-center space-x-0.5 h-3.5">
+            {[0.25, 0.55, 0.85, 0.45, 0.9, 0.6].map((scale, i) => (
               <div
                 key={i}
-                className="w-0.5 bg-red-500 rounded-full transition-all duration-75"
+                className="w-0.5 bg-rose-500 rounded-full transition-all duration-75"
                 style={{
-                  height: `${Math.max(3, Math.min(12, 3 + audioLevel * 14 * scale))}px`,
+                  height: `${Math.max(3, Math.min(13, 3 + audioLevel * 14 * scale))}px`,
                 }}
               />
             ))}
@@ -194,127 +322,123 @@ export const AudioInput: React.FC<AudioInputProps> = ({ onTranscription, disable
 
           <button
             type="button"
-            onClick={stopAndTranscribe}
-            className="flex items-center space-x-1 px-2 py-0.5 bg-red-600 hover:bg-red-700 text-white rounded-md font-medium text-[11px] transition-colors"
-            title="Stop and transcribe speech"
+            onClick={() => void stopAndTranscribe()}
+            className="flex items-center space-x-1 px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-md font-medium text-[11px] transition-colors"
+            title="Finish recording"
           >
-            <Square className="w-3 h-3 fill-current" />
+            <Square className="w-2.5 h-2.5 fill-current" />
             <span>Done</span>
           </button>
 
           <button
             type="button"
             onClick={cancelRecording}
-            className="p-1 hover:bg-red-200/60 rounded-md text-red-600 transition-colors"
-            title="Cancel recording"
+            className="p-1 hover:bg-rose-500/15 rounded-md text-rose-500 transition-colors"
+            aria-label="Cancel recording"
+            title="Cancel"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       ) : isProcessing ? (
-        /* Processing / Transcribing Spinner */
-        <div className="flex items-center space-x-1.5 px-3 py-1 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs shadow-xs">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
-          <span className="font-medium">Whistle transcribing...</span>
+        <div className="flex items-center space-x-1.5 px-2.5 py-1.5 bg-indigo-500/10 border border-indigo-500/25 rounded-lg text-indigo-600 dark:text-indigo-300 text-xs animate-fadeIn">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <span className="text-[11px] font-medium hidden sm:inline">Transcribing…</span>
         </div>
       ) : (
-        /* Idle State Controls */
-        <div className="flex items-center space-x-1">
-          {/* Microphone Record Button */}
+        <div className="flex items-center space-x-0.5" ref={langPopoverRef}>
           <button
             type="button"
-            onClick={startRecording}
-            disabled={disabled}
-            className="p-2 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-xl disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-            title="Voice Input (Whistle STT · 16.9 MB)"
+            onClick={() => void startRecording()}
+            disabled={disabled || isAudioUnavailable}
+            className="btn-ghost p-2 disabled:opacity-40 disabled:pointer-events-none"
+            aria-label={isAudioUnavailable ? 'Voice input unavailable' : 'Voice input'}
+            title={isAudioUnavailable ? 'Speech-to-text engine unavailable' : 'Speak query'}
           >
             <Mic className="w-4 h-4" />
           </button>
 
-          {/* Audio File Upload Button */}
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => setShowLanguageSelect((prev) => !prev)}
             disabled={disabled}
-            className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-            title="Upload audio clip (.wav)"
+            className="btn-ghost px-1.5 py-1.5 text-[10px] font-mono uppercase tracking-wide disabled:opacity-40 disabled:pointer-events-none"
+            aria-label="Voice options and audio upload"
+            title="Speech language & WAV upload"
           >
-            <Upload className="w-4 h-4" />
+            <Globe className="w-3 h-3 opacity-70" />
+            <span className="hidden sm:inline">{selectedLanguage ? selectedLanguage : 'AUTO'}</span>
           </button>
 
-          {/* Language / Whistle Options Selector Toggle */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setShowLanguageSelect(!showLanguageSelect)}
-              className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-200 text-slate-500 hover:text-slate-700 hover:bg-slate-50 transition-colors"
-              title="Select speech language"
-            >
-              {selectedLanguage ? selectedLanguage.toUpperCase() : 'AUTO'}
-            </button>
-
-            {showLanguageSelect && (
-              <div className="absolute bottom-full mb-1 right-0 w-36 bg-white border border-slate-200 rounded-lg shadow-lg p-1.5 text-xs z-50 animate-fadeIn">
-                <div className="px-1.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                  Language
+          {showLanguageSelect && (
+            <div className="absolute bottom-full mb-2 right-0 w-48 bg-white dark:bg-obsidian-850 border border-black/[0.08] dark:border-white/[0.1] rounded-xl shadow-xl p-1.5 text-xs z-50 animate-scaleUp">
+              {isAudioUnavailable && (
+                <div className="px-2.5 py-1.5 mb-1 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-300 text-[11px] leading-snug">
+                  Speech engine is unavailable in this environment.
                 </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isAudioUnavailable}
+                className="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg text-zinc-700 dark:text-zinc-200 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] disabled:opacity-40 disabled:pointer-events-none transition-colors text-left"
+              >
+                <Upload className="w-3.5 h-3.5 text-zinc-400" />
+                <span>Upload .wav clip</span>
+              </button>
+
+              <div className="my-1 border-t border-black/[0.05] dark:border-white/[0.06]" />
+              <div className="px-2 py-1 text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+                Speech Language
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedLanguage('');
+                  setShowLanguageSelect(false);
+                }}
+                className={`w-full text-left px-2.5 py-1 rounded-lg text-xs transition-colors ${
+                  !selectedLanguage
+                    ? 'bg-indigo-500/[0.12] text-indigo-600 dark:text-indigo-300 font-medium'
+                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-zinc-700 dark:text-zinc-300'
+                }`}
+              >
+                Auto-detect
+              </button>
+
+              {status?.supported_languages?.map((lang) => (
                 <button
+                  key={lang}
                   type="button"
                   onClick={() => {
-                    setSelectedLanguage('');
+                    setSelectedLanguage(lang);
                     setShowLanguageSelect(false);
                   }}
-                  className={`w-full text-left px-2 py-1 rounded text-xs ${
-                    !selectedLanguage ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'hover:bg-slate-50 text-slate-700'
+                  className={`w-full text-left px-2.5 py-1 rounded-lg text-xs transition-colors ${
+                    selectedLanguage === lang
+                      ? 'bg-indigo-500/[0.12] text-indigo-600 dark:text-indigo-300 font-medium'
+                      : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-zinc-700 dark:text-zinc-300'
                   }`}
                 >
-                  Auto-detect
+                  {LANGUAGE_NAMES[lang] || lang}
                 </button>
-                {status?.supported_languages?.map((lang) => (
-                  <button
-                    key={lang}
-                    type="button"
-                    onClick={() => {
-                      setSelectedLanguage(lang);
-                      setShowLanguageSelect(false);
-                    }}
-                    className={`w-full text-left px-2 py-1 rounded text-xs capitalize ${
-                      selectedLanguage === lang
-                        ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                        : 'hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    {lang === 'en'
-                      ? 'English'
-                      : lang === 'de'
-                      ? 'German'
-                      : lang === 'fr'
-                      ? 'French'
-                      : lang === 'es'
-                      ? 'Spanish'
-                      : lang === 'it'
-                      ? 'Italian'
-                      : lang === 'nl'
-                      ? 'Dutch'
-                      : lang === 'pl'
-                      ? 'Polish'
-                      : lang}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Floating Error Toast */}
       {errorMsg && (
-        <div className="absolute bottom-full mb-2 right-0 bg-red-600 text-white text-xs px-2.5 py-1 rounded-md shadow-md flex items-center space-x-1.5 z-50">
+        <div className="absolute bottom-full mb-2 right-0 bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-xs px-3 py-1.5 rounded-lg shadow-lg flex items-center space-x-2 z-50 whitespace-nowrap animate-fadeIn">
+          <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
           <span>{errorMsg}</span>
           <button
             type="button"
             onClick={() => setErrorMsg(null)}
-            className="hover:opacity-75"
+            className="opacity-70 hover:opacity-100"
+            aria-label="Dismiss error"
           >
             <X className="w-3 h-3" />
           </button>

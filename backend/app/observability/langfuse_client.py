@@ -1,13 +1,15 @@
 import os
 import logging
+import threading
 from contextlib import contextmanager
 from typing import Optional, Dict, Any, List, Generator
-from backend.app.config import settings
+from backend.app.config import settings, is_placeholder_secret
 
 logger = logging.getLogger(__name__)
 
 _langfuse_client = None
 _client_initialized = False
+_client_lock = threading.Lock()
 
 
 class NoOpObservation:
@@ -30,43 +32,72 @@ def get_langfuse_client():
     if _client_initialized:
         return _langfuse_client
 
-    _client_initialized = True
+    with _client_lock:
+        if _client_initialized:
+            return _langfuse_client
 
-    if not settings.langfuse_enabled:
-        logger.info("Langfuse observability is disabled by configuration.")
-        _langfuse_client = None
-        return None
+        if not settings.langfuse_enabled:
+            logger.info("Langfuse observability is disabled by configuration.")
+            _langfuse_client = None
+            _client_initialized = True
+            return None
 
-    public_key = settings.langfuse_public_key or os.environ.get("LANGFUSE_PUBLIC_KEY")
-    secret_key = settings.langfuse_secret_key or os.environ.get("LANGFUSE_SECRET_KEY")
-    host = settings.langfuse_base_url or os.environ.get("LANGFUSE_BASE_URL") or os.environ.get("LANGFUSE_HOST")
+        public_key = settings.langfuse_public_key or os.environ.get("LANGFUSE_PUBLIC_KEY")
+        secret_key = settings.langfuse_secret_key or os.environ.get("LANGFUSE_SECRET_KEY")
+        host = settings.langfuse_base_url or os.environ.get("LANGFUSE_BASE_URL") or os.environ.get("LANGFUSE_HOST")
 
-    if not (public_key and secret_key):
-        logger.warning("Langfuse credentials not found. Tracing will run in no-op mode.")
-        _langfuse_client = None
-        return None
+        if is_placeholder_secret(public_key) or is_placeholder_secret(secret_key):
+            logger.warning("Langfuse credentials not found. Tracing will run in no-op mode.")
+            _langfuse_client = None
+            _client_initialized = True
+            return None
 
-    try:
-        from langfuse import Langfuse
-        _langfuse_client = Langfuse(
-            public_key=public_key,
-            secret_key=secret_key,
-            host=host
-        )
-        if _langfuse_client.auth_check():
-            logger.info("Langfuse client authenticated successfully.")
-        else:
-            logger.warning("Langfuse auth_check failed. Traces may not be accepted.")
-    except Exception as e:
-        logger.error(f"Failed to initialize Langfuse client: {e}")
-        _langfuse_client = None
+        try:
+            from langfuse import Langfuse
+            client = Langfuse(
+                public_key=public_key,
+                secret_key=secret_key,
+                host=host
+            )
+            if client.auth_check():
+                logger.info("Langfuse client authenticated successfully.")
+            else:
+                logger.warning("Langfuse auth_check failed. Traces may not be accepted.")
+            _langfuse_client = client
+        except Exception as e:
+            logger.error(f"Failed to initialize Langfuse client: {e}")
+            _langfuse_client = None
+        finally:
+            _client_initialized = True
 
-    return _langfuse_client
+        return _langfuse_client
 
 
 def is_tracing_enabled() -> bool:
     """Return True if Langfuse client is active and configured."""
     return get_langfuse_client() is not None
+
+
+def _safe_wrap_cm(cm: Any, fallback_value: Any, log_label: str) -> Generator[Any, None, None]:
+    """Enter and exit a Langfuse context manager safely without masking caller exceptions."""
+    try:
+        entered = cm.__enter__()
+    except Exception as e:
+        logger.debug(f"Langfuse {log_label} __enter__ error: {e}")
+        yield fallback_value
+        return
+
+    exc_info = (None, None, None)
+    try:
+        yield entered
+    except BaseException as exc:
+        exc_info = (type(exc), exc, exc.__traceback__)
+        raise
+    finally:
+        try:
+            cm.__exit__(*exc_info)
+        except Exception as e:
+            logger.debug(f"Langfuse {log_label} __exit__ error: {e}")
 
 
 @contextmanager
@@ -90,7 +121,7 @@ def trace_context(
         return
 
     try:
-        with client.start_as_current_observation(
+        cm = client.start_as_current_observation(
             name=name,
             as_type=as_type,
             input=input,
@@ -102,11 +133,13 @@ def trace_context(
             level=level,
             status_message=status_message,
             **kwargs
-        ) as obs:
-            yield obs
+        )
     except Exception as e:
         logger.debug(f"Langfuse trace_context error for '{name}': {e}")
         yield NoOpObservation()
+        return
+
+    yield from _safe_wrap_cm(cm, NoOpObservation(), f"trace_context '{name}'")
 
 
 @contextmanager
@@ -134,18 +167,20 @@ def propagate_trace_attributes(
                 for k, v in metadata.items()
             }
 
-        with propagate_attributes(
+        cm = propagate_attributes(
             session_id=session_id,
             user_id=user_id,
             tags=tags,
             metadata=clean_metadata,
             version=version,
             trace_name=trace_name
-        ):
-            yield
+        )
     except Exception as e:
         logger.debug(f"Langfuse propagate_trace_attributes error: {e}")
         yield
+        return
+
+    yield from _safe_wrap_cm(cm, None, "propagate_trace_attributes")
 
 
 def get_trace_id() -> Optional[str]:
